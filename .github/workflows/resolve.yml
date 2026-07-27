@@ -1,0 +1,307 @@
+name: Resolve lockfile conflicts (reusable)
+
+# Reusable workflow — contains ALL the resolver logic. Target repos never
+# copy this; they commit a small caller stub (see examples/) that declares
+# the triggers and points here:
+#
+#   uses: <owner>/lockfile-bot/.github/workflows/resolve.yml@v1
+#
+# The caller stub owns event wiring (push/label/dispatch + fork guard);
+# this workflow owns everything else. Because reusable workflows share the
+# caller's `github` context, all repo/PR references below resolve to the
+# TARGET repo, not this one.
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: "Only process this PR number (empty = all opted-in PRs)"
+        type: string
+        default: ""
+      dry_run:
+        description: "Resolve everything but do NOT push or comment"
+        type: boolean
+        default: false
+      opt_in_label:
+        description: "PRs carrying this label are kept continuously mergeable (standing subscription). Must match the label in the caller's pull_request_target guard."
+        type: string
+        default: "enable-lockfile-bot"
+      allowed_authors:
+        description: "Comma-separated GitHub usernames whose PRs may be processed. Empty = every author (label is the only gate)."
+        type: string
+        default: ""
+      resolver_repo:
+        description: "owner/name of this bot's repo, for fetching the merge script. Empty = <caller's owner>/lockfile-bot."
+        type: string
+        default: ""
+      resolver_ref:
+        description: "Ref of the bot repo to fetch the merge script from. Pin this to the same ref as the caller's `uses:` line."
+        type: string
+        default: "main"
+      # Pin to the versions the TARGET repo's CI uses (package.json engines +
+      # packageManager, .nvmrc) so the regenerated lockfile matches what its
+      # CI installs. A different Node/pnpm can produce a divergent lockfile.
+      node_version:
+        type: string
+        default: "24.12.0"
+      pnpm_version:
+        type: string
+        default: "10.15.1"
+    secrets:
+      app_id:
+        description: "GitHub App ID (the app needs Contents + Pull requests read/write, installed on the target repo AND this bot repo)"
+        required: true
+      app_private_key:
+        description: "GitHub App private key (PEM)"
+        required: true
+      # Only needed when the target repo resolves packages through the
+      # private JFrog registry (see its .npmrc). Omit otherwise.
+      jfrog_reader_token:
+        required: false
+      jfrog_username:
+        required: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    steps:
+      # Mint a short-lived installation token for the GitHub App. Comments,
+      # label edits, and pushes are attributed to <app>[bot], and pushes made
+      # with an app token still re-trigger CI on the PR (unlike the default
+      # GITHUB_TOKEN). `owner:` scopes the token to the whole installation so
+      # it can also read this bot's repo for the merge script.
+      - name: Mint app token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.app_id }}
+          private-key: ${{ secrets.app_private_key }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Checkout target repo (full history needed for merges)
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+
+      # The caller's repo does not contain the merge script — fetch it from
+      # this bot's repo, stash it outside the workspace, and remove the
+      # checkout so it can't interfere with the target repo's working tree.
+      - name: Fetch merge script from the bot repo
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.resolver_repo || format('{0}/lockfile-bot', github.repository_owner) }}
+          ref: ${{ inputs.resolver_ref }}
+          path: .lockfile-resolver
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Stash merge script outside the workspace
+        run: |
+          cp .lockfile-resolver/.github/scripts/merge-package-json.mjs "$RUNNER_TEMP/merge-package-json.mjs"
+          rm -rf .lockfile-resolver
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ inputs.pnpm_version }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Resolve conflicted PRs
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          OPT_IN_LABEL: ${{ inputs.opt_in_label }}
+          ALLOWED_AUTHORS: ${{ inputs.allowed_authors }}
+          ONLY_PR: ${{ inputs.pr_number }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          JFROG_READER_TOKEN: ${{ secrets.jfrog_reader_token }}
+          JFROG_USERNAME: ${{ secrets.jfrog_username }}
+        run: |
+          set -euo pipefail
+
+          # Commit as the app's bot identity — the "<id>+<slug>[bot]" email
+          # form is what GitHub matches to give commits the app's avatar
+          # and profile link. The id is looked up live so an app rename
+          # can't silently break attribution.
+          BOT="${APP_SLUG}[bot]"
+          BOT_ID=$(gh api "/users/${BOT}" --jq .id)
+          git config user.name  "$BOT"
+          git config user.email "${BOT_ID}+${BOT}@users.noreply.github.com"
+
+          # ── Private registry auth (JFrog), only if the caller passed it ──
+          if [ -n "${JFROG_READER_TOKEN:-}" ]; then
+            npm config set email "${JFROG_USERNAME}"
+            npm config set '//scribd.jfrog.io/artifactory/api/npm/npm-local/:_authToken' "${JFROG_READER_TOKEN}"
+          fi
+
+          MERGE_SCRIPT="$RUNNER_TEMP/merge-package-json.mjs"
+
+          if [ -n "$ONLY_PR" ]; then
+            echo "$ONLY_PR" > /tmp/prs.txt
+          else
+            gh pr list --state open --limit 100 \
+              --label "$OPT_IN_LABEL" \
+              --json number --jq '.[].number' > /tmp/prs.txt || true
+            # GitHub computes mergeability lazily; listing warms it up.
+            sleep 10
+          fi
+
+          if [ ! -s /tmp/prs.txt ]; then
+            echo "No opted-in PRs found (label: $OPT_IN_LABEL)."
+            exit 0
+          fi
+
+          ALLOWED="$(echo "$ALLOWED_AUTHORS" | tr -d '[:space:]')"
+
+          while read -r PR; do
+            [ -z "$PR" ] && continue
+            echo "::group::PR #$PR"
+
+            # Mergeability is computed lazily; poll until GitHub has an answer
+            for attempt in 1 2 3 4 5 6; do
+              INFO=$(gh pr view "$PR" --json mergeable,isCrossRepository,headRefName,labels,author)
+              MERGEABLE=$(echo "$INFO" | jq -r .mergeable)
+              [ "$MERGEABLE" != "UNKNOWN" ] && break
+              echo "mergeability still UNKNOWN, retrying ($attempt/6)..."
+              sleep 10
+            done
+            IS_FORK=$(echo "$INFO"   | jq -r .isCrossRepository)
+            BRANCH=$(echo "$INFO"    | jq -r .headRefName)
+            AUTHOR=$(echo "$INFO"    | jq -r .author.login)
+            HAS_LABEL=$(echo "$INFO" | jq -r --arg L "$OPT_IN_LABEL" '[.labels[].name] | index($L) != null')
+
+            # ── Gates ────────────────────────────────────────────────────
+            if [ "$HAS_LABEL" != "true" ]; then
+              echo "skipping: missing opt-in label '$OPT_IN_LABEL'"
+              echo "::endgroup::"; continue
+            fi
+            # Author allowlist is a pilot gate — an empty list means open
+            # to every author (the label stays the only opt-in).
+            if [ -n "$ALLOWED" ]; then
+              case ",$ALLOWED," in
+                *",$AUTHOR,"*) ;;
+                *) echo "skipping: author '$AUTHOR' not in allowlist"
+                   echo "::endgroup::"; continue ;;
+              esac
+            fi
+
+            if [ "$MERGEABLE" != "CONFLICTING" ] || [ "$IS_FORK" = "true" ]; then
+              echo "skipping (mergeable=$MERGEABLE fork=$IS_FORK)"
+              # Standing subscription: keep the label so the next push to
+              # the default branch re-checks this PR.
+              echo "::endgroup::"; continue
+            fi
+
+            git fetch origin "$BRANCH" main
+            git checkout -B "$BRANCH" "origin/$BRANCH"
+
+            # ── Live status comment: post now, edit in place when done ────
+            RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            STATUS_COMMENT_ID=""
+            if [ "$DRY_RUN" != "true" ]; then
+              STATUS_COMMENT_ID=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+                -f body=":hourglass_flowing_sand: **Resolving \`package.json\`/\`pnpm-lock.yaml\` conflicts with \`main\`…** ([watch live logs]($RUN_URL))" \
+                --jq .id 2>/dev/null) || true
+            fi
+            update_status() {
+              if [ -n "$STATUS_COMMENT_ID" ]; then
+                gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$STATUS_COMMENT_ID" \
+                  -f body="$1" >/dev/null || true
+              else
+                gh pr comment "$PR" --body "$1" || true
+              fi
+            }
+
+            if git merge origin/main --no-edit; then
+              if [ "$DRY_RUN" = "true" ]; then
+                echo "DRY RUN: would push clean merge of main into $BRANCH"
+              else
+                git push origin "$BRANCH"
+                update_status ":white_check_mark: **No file conflicts after all** — merged \`main\` into this branch cleanly. Pull before pushing new commits. ([logs]($RUN_URL))"
+              fi
+              echo "::endgroup::"; continue
+            fi
+
+            CONFLICTS=$(git diff --name-only --diff-filter=U)
+            echo "conflicted files:"; echo "$CONFLICTS"
+
+            UNSAFE=0
+            while read -r f; do
+              ok=0
+              case "$f" in
+                package.json|*/package.json|pnpm-lock.yaml) ok=1 ;;
+              esac
+              [ "$ok" = "0" ] && UNSAFE=1 && echo "not allowed: $f"
+            done <<< "$CONFLICTS"
+
+            resolve_failed=0
+            if [ "$UNSAFE" = "1" ]; then
+              resolve_failed=1
+            else
+              # 1. Semantically merge every conflicted package.json
+              while read -r f; do
+                case "$f" in
+                  package.json|*/package.json)
+                    # Stage :1 (base) is legitimately absent when the file was
+                    # added on both branches — fall back to {} there.
+                    git show ":1:$f" > /tmp/base.json 2>/dev/null || echo '{}' > /tmp/base.json
+                    # Stages :2 (ours) and :3 (theirs) missing means a
+                    # file-level modify/delete: one side edited package.json
+                    # while the other deleted the whole file. That is never
+                    # safe to auto-resolve — hand it to a human rather than
+                    # synthesizing {} (which could look like a clean merge).
+                    if ! git show ":2:$f" > /tmp/ours.json 2>/dev/null \
+                       || ! git show ":3:$f" > /tmp/theirs.json 2>/dev/null; then
+                      echo "modify/delete on $f (a conflict side is missing) — not auto-resolving"
+                      resolve_failed=1
+                    elif node "$MERGE_SCRIPT" \
+                         /tmp/base.json /tmp/ours.json /tmp/theirs.json "$f"; then
+                      git add "$f"
+                    else
+                      echo "semantic merge failed for $f"
+                      resolve_failed=1
+                    fi
+                    ;;
+                esac
+              done <<< "$CONFLICTS"
+
+              # 2. Regenerate the lockfile (pnpm handles the conflicted one)
+              if [ "$resolve_failed" = "0" ]; then
+                if pnpm install --lockfile-only --no-frozen-lockfile; then
+                  git add pnpm-lock.yaml
+                  git commit -m "chore: merge main and auto-resolve package.json/pnpm-lock.yaml [lockfile-bot]"
+                  if [ "$DRY_RUN" = "true" ]; then
+                    echo "DRY RUN: resolution succeeded. Diff that WOULD be pushed:"
+                    git show --stat HEAD
+                    # `|| true`: head exits after 200 lines, giving git diff a
+                    # SIGPIPE (exit 141) that pipefail would turn fatal.
+                    git diff HEAD~1 HEAD -- 'package.json' '*/package.json' | head -200 || true
+                  else
+                    git push origin "$BRANCH"
+                    update_status ":white_check_mark: **Conflicts resolved** — merged \`main\` and auto-resolved \`package.json\`/\`pnpm-lock.yaml\`. Please \`git pull\` before pushing new commits. ([logs]($RUN_URL))"
+                  fi
+                else
+                  echo "pnpm install failed"
+                  resolve_failed=1
+                fi
+              fi
+            fi
+
+            if [ "$resolve_failed" = "1" ]; then
+              git merge --abort || true
+              if [ "$DRY_RUN" = "true" ]; then
+                echo "DRY RUN: would comment on PR #$PR that manual resolution is needed"
+              else
+                # The label IS removed on failure — otherwise a PR with a
+                # human-level conflict would retry and re-comment on every
+                # push to the default branch. Re-adding it re-subscribes.
+                update_status ":x: **Couldn't auto-resolve safely** — conflicts outside \`package.json\`/\`pnpm-lock.yaml\`, or an ambiguous change. Fix \`package.json\` manually, then run \`pnpm install\` (pnpm repairs the conflicted lockfile automatically). Label removed; re-add \`$OPT_IN_LABEL\` to retry. ([logs]($RUN_URL))"
+                gh pr edit "$PR" --remove-label "$OPT_IN_LABEL" || true
+              fi
+            fi
+
+            git checkout --detach
+            echo "::endgroup::"
+          done < /tmp/prs.txt

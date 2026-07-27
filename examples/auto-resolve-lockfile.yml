@@ -1,0 +1,79 @@
+# Caller stub — copy this file into a target repo as
+# .github/workflows/auto-resolve-lockfile.yml (on the DEFAULT branch).
+#
+# One-time repo setup (see the bot repo's README for details):
+#   1. Install the GitHub App on the repo.
+#   2. Add the LOCKFILE_BOT_APP_ID and LOCKFILE_BOT_APP_PRIVATE_KEY
+#      Actions secrets (app-specific names so they can't collide with
+#      other apps' secrets in the same repo).
+#   3. Create the `enable-lockfile-bot` label.
+#
+# Replace OWNER below with the account/org that hosts the lockfile-bot repo,
+# and pin the ref (@v1 tag or @<sha>) instead of @main once the bot is stable.
+
+name: Auto-resolve lockfile conflicts
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Only process this PR number (leave empty = all opted-in PRs)"
+        required: false
+        default: ""
+      dry_run:
+        description: "Dry run: resolve everything but do NOT push or comment"
+        type: boolean
+        default: true
+  # Adding the opt-in label to a PR triggers an immediate real run and
+  # subscribes it to the continuous sweeps below.
+  # pull_request_target, NOT pull_request: plain pull_request events run
+  # against the PR's merge commit, which GitHub cannot create while the PR
+  # is CONFLICTING — so labeling a conflicted PR would never start a run.
+  pull_request_target:
+    types: [labeled]
+  # Continuous mode: keep opted-in PRs mergeable by re-running whenever a
+  # push to the default branch touches the conflict-prone files.
+  push:
+    branches: [main]
+    paths:
+      - "package.json"
+      - "**/package.json"
+      - "pnpm-lock.yaml"
+
+concurrency:
+  group: auto-resolve-lockfile
+  cancel-in-progress: false
+
+# Everything runs on the app's installation token; the default GITHUB_TOKEN
+# needs no permissions at all.
+permissions: {}
+
+jobs:
+  resolve:
+    # For label events, only react to the opt-in label (must match the
+    # opt_in_label input), and never start for fork PRs — pull_request_target
+    # DOES expose secrets to fork-triggered runs, and untrusted fork code
+    # must never run with a push-capable token. Do not remove this guard.
+    if: >-
+      github.event_name != 'pull_request_target' ||
+      (github.event.label.name == 'enable-lockfile-bot' &&
+       !github.event.pull_request.head.repo.fork)
+    uses: OWNER/lockfile-bot/.github/workflows/resolve.yml@main
+    with:
+      pr_number: ${{ format('{0}', inputs.pr_number || github.event.pull_request.number || '') }}
+      # Label-triggered and push-triggered runs are real runs; manual runs
+      # respect the dry_run checkbox.
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+      # Optional pilot gate: only PRs authored by these users are processed.
+      # Uncomment and list comma-separated usernames to restrict the rollout;
+      # leave commented (empty = everyone with the label) to run open.
+      # allowed_authors: "anicarrr"
+      # Match these to what this repo's CI uses:
+      # node_version: "24.12.0"
+      # pnpm_version: "10.15.1"
+    secrets:
+      app_id: ${{ secrets.LOCKFILE_BOT_APP_ID }}
+      app_private_key: ${{ secrets.LOCKFILE_BOT_APP_PRIVATE_KEY }}
+      # Only for repos that resolve @scribd packages through JFrog:
+      # jfrog_reader_token: ${{ secrets.SCRIBD__JFROG__IO_GENERIC_READER_TOKEN }}
+      # jfrog_username: ${{ secrets.SCRIBD__JFROG__IO_GENERIC_USERNAME }}

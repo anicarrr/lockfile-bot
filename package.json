@@ -1,0 +1,8 @@
+{
+	"name": "lockfile-bot",
+	"private": true,
+	"description": "Reusable GitHub Actions workflow that keeps opted-in PRs mergeable by auto-resolving package.json/pnpm-lock.yaml conflicts",
+	"scripts": {
+		"test": "node --test '.github/scripts/*.test.mjs'"
+	}
+}
