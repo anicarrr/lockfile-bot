@@ -155,13 +155,29 @@ jobs:
 
           ALLOWED="$(echo "$ALLOWED_AUTHORS" | tr -d '[:space:]')"
 
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+          # Commit status on the PR's head commit — this is what puts the
+          # yellow "in progress" wheel back in the PR's merge box on
+          # push-triggered runs (those belong to the main-branch commit, so
+          # GitHub never surfaces the run itself on the PR page). Needs the
+          # app permission "Commit statuses: Read & write"; fails soft if
+          # it's missing so resolution still works without it.
+          # $1=state $2=description $3=sha (defaults to the PR head)
+          set_commit_status() {
+            [ "$DRY_RUN" = "true" ] && return 0
+            gh api "repos/$GITHUB_REPOSITORY/statuses/${3:-$HEAD_SHA}" \
+              -f state="$1" -f context="lockfile-bot" -f description="$2" \
+              -f target_url="$RUN_URL" >/dev/null 2>&1 || true
+          }
+
           while read -r PR; do
             [ -z "$PR" ] && continue
             echo "::group::PR #$PR"
 
             # Mergeability is computed lazily; poll until GitHub has an answer
             for attempt in 1 2 3 4 5 6; do
-              INFO=$(gh pr view "$PR" --json mergeable,isCrossRepository,headRefName,labels,author)
+              INFO=$(gh pr view "$PR" --json mergeable,isCrossRepository,headRefName,headRefOid,labels,author)
               MERGEABLE=$(echo "$INFO" | jq -r .mergeable)
               [ "$MERGEABLE" != "UNKNOWN" ] && break
               echo "mergeability still UNKNOWN, retrying ($attempt/6)..."
@@ -169,6 +185,7 @@ jobs:
             done
             IS_FORK=$(echo "$INFO"   | jq -r .isCrossRepository)
             BRANCH=$(echo "$INFO"    | jq -r .headRefName)
+            HEAD_SHA=$(echo "$INFO"  | jq -r .headRefOid)
             AUTHOR=$(echo "$INFO"    | jq -r .author.login)
             HAS_LABEL=$(echo "$INFO" | jq -r --arg L "$OPT_IN_LABEL" '[.labels[].name] | index($L) != null')
 
@@ -194,11 +211,12 @@ jobs:
               echo "::endgroup::"; continue
             fi
 
+            set_commit_status pending "Resolving package.json/pnpm-lock.yaml conflicts with main…"
+
             git fetch origin "$BRANCH" main
             git checkout -B "$BRANCH" "origin/$BRANCH"
 
             # ── Live status comment: post now, edit in place when done ────
-            RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             STATUS_COMMENT_ID=""
             if [ "$DRY_RUN" != "true" ]; then
               STATUS_COMMENT_ID=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
@@ -219,6 +237,10 @@ jobs:
                 echo "DRY RUN: would push clean merge of main into $BRANCH"
               else
                 git push origin "$BRANCH"
+                # The push moved the PR head — finish the status on the NEW
+                # sha (what the merge box now shows) and close out the old.
+                set_commit_status success "Merged main cleanly — no conflicts" "$(git rev-parse HEAD)"
+                set_commit_status success "Merged main cleanly — no conflicts"
                 update_status ":white_check_mark: **No file conflicts after all** — merged \`main\` into this branch cleanly. Pull before pushing new commits. ([logs]($RUN_URL))"
               fi
               echo "::endgroup::"; continue
@@ -280,6 +302,9 @@ jobs:
                     git diff HEAD~1 HEAD -- 'package.json' '*/package.json' | head -200 || true
                   else
                     git push origin "$BRANCH"
+                    # See the clean-merge path: status goes on the new head.
+                    set_commit_status success "Conflicts auto-resolved" "$(git rev-parse HEAD)"
+                    set_commit_status success "Conflicts auto-resolved"
                     update_status ":white_check_mark: **Conflicts resolved** — merged \`main\` and auto-resolved \`package.json\`/\`pnpm-lock.yaml\`. Please \`git pull\` before pushing new commits. ([logs]($RUN_URL))"
                   fi
                 else
@@ -297,6 +322,7 @@ jobs:
                 # The label IS removed on failure — otherwise a PR with a
                 # human-level conflict would retry and re-comment on every
                 # push to the default branch. Re-adding it re-subscribes.
+                set_commit_status failure "Couldn't auto-resolve — manual fix needed"
                 update_status ":x: **Couldn't auto-resolve safely** — conflicts outside \`package.json\`/\`pnpm-lock.yaml\`, or an ambiguous change. Fix \`package.json\` manually, then run \`pnpm install\` (pnpm repairs the conflicted lockfile automatically). Label removed; re-add \`$OPT_IN_LABEL\` to retry. ([logs]($RUN_URL))"
                 gh pr edit "$PR" --remove-label "$OPT_IN_LABEL" || true
               fi

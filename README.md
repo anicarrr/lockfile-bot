@@ -36,8 +36,12 @@ small caller stub.
 
 ## One-time setup (this repo)
 
-1. Create/keep the GitHub App with **Contents: Read & write** and
-   **Pull requests: Read & write**.
+1. Create/keep the GitHub App with **Contents: Read & write**,
+   **Pull requests: Read & write**, and **Commit statuses: Read & write**
+   (statuses power the pending/success wheel in the PR merge box; the bot
+   still works without them). When adding a permission to an existing app,
+   each installation must accept the update (app settings → Install App →
+   the gear next to the account → approve the pending permission request).
 2. Install the app on **this repo too** (the reusable workflow fetches the
    merge script from here using the app's token — or make this repo public).
 
