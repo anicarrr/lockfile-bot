@@ -21,7 +21,9 @@ function runMerge(base, ours, theirs) {
   const dir = mkdtempSync(join(tmpdir(), "merge-pkg-test-"));
   const write = (name, value) => {
     const file = join(dir, name);
-    writeFileSync(file, typeof value === "string" ? value : JSON.stringify(value, null, 2));
+    // Object fixtures get the trailing newline real package.json files have;
+    // string fixtures are written verbatim so tests can control formatting.
+    writeFileSync(file, typeof value === "string" ? value : JSON.stringify(value, null, 2) + "\n");
     return file;
   };
   const outPath = join(dir, "out.json");
@@ -312,6 +314,34 @@ describe("CLI contract", () => {
     const r = runMerge(doc, doc, doc);
     assert.equal(r.code, 0);
     assert.equal(r.raw, JSON.stringify(r.merged, null, 2) + "\n");
+  });
+
+  test("4-space indent in theirs (main) -> 4-space output", () => {
+    const doc = pkg({ axios: "^1.0.0" });
+    const r = runMerge(doc, doc, JSON.stringify(doc, null, 4) + "\n");
+    assert.equal(r.code, 0);
+    assert.equal(r.raw, JSON.stringify(doc, null, 4) + "\n");
+  });
+
+  test("tab indent in theirs (main) -> tab output", () => {
+    const doc = pkg({ axios: "^1.0.0" });
+    const r = runMerge(doc, doc, JSON.stringify(doc, null, "\t") + "\n");
+    assert.equal(r.code, 0);
+    assert.equal(r.raw, JSON.stringify(doc, null, "\t") + "\n");
+  });
+
+  test("theirs has no indentation (single line) -> falls back to ours", () => {
+    const doc = pkg({ axios: "^1.0.0" });
+    const r = runMerge(doc, JSON.stringify(doc, null, 4) + "\n", JSON.stringify(doc) + "\n");
+    assert.equal(r.code, 0);
+    assert.equal(r.raw, JSON.stringify(doc, null, 4) + "\n");
+  });
+
+  test("no trailing newline in theirs -> none in output", () => {
+    const doc = pkg({ axios: "^1.0.0" });
+    const r = runMerge(doc, doc, JSON.stringify(doc, null, 2));
+    assert.equal(r.code, 0);
+    assert.equal(r.raw, JSON.stringify(doc, null, 2));
   });
 
   test("no output file is written when the merge conflicts", () => {

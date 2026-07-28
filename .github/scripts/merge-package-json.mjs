@@ -150,5 +150,24 @@ if (conflicts.length > 0) {
   process.exit(1);
 }
 
-writeFileSync(outPath, JSON.stringify(merged, null, 2) + "\n");
+// Reuse the input file's formatting so the rewrite itself never shows up
+// as indentation churn in the diff. "theirs" is main's version in the
+// workflow (the bot merges origin/main into the PR branch), so main's
+// style wins; ours/base are fallbacks for files with no detectable indent.
+function detectIndent() {
+  for (const p of [theirsPath, oursPath, basePath]) {
+    try {
+      const m = readFileSync(p, "utf8").match(/^([ \t]+)\S/m);
+      if (m) return m[1];
+    } catch {}
+  }
+  return "  ";
+}
+
+let trailingNewline = "\n";
+try {
+  trailingNewline = readFileSync(theirsPath, "utf8").endsWith("\n") ? "\n" : "";
+} catch {}
+
+writeFileSync(outPath, JSON.stringify(merged, null, detectIndent()) + trailingNewline);
 console.error("package.json merged cleanly");
