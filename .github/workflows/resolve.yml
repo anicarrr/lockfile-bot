@@ -78,6 +78,25 @@ jobs:
           private-key: ${{ secrets.app_private_key }}
           owner: ${{ github.repository_owner }}
 
+      # Instant feedback: everything below (full-history checkout, second
+      # checkout for the merge script, pnpm/node setup) runs for a minute+
+      # before the resolve loop posts its first status, so a label-triggered
+      # run looks dead in the PR UI until then. The label event already
+      # carries the PR head sha — flag it pending the moment the runner is
+      # up. Fails soft if the app lacks the Commit statuses permission,
+      # like the statuses in the resolve step.
+      - name: Instant pending status (label-triggered runs)
+        if: github.event_name == 'pull_request_target' && !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+            -f state=pending -f context="lockfile-bot" \
+            -f description="Queued — checking for lockfile conflicts…" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            >/dev/null || true
+
       - name: Checkout target repo (full history needed for merges)
         uses: actions/checkout@v5
         with:
@@ -200,6 +219,8 @@ jobs:
               case ",$ALLOWED," in
                 *",$AUTHOR,"*) ;;
                 *) echo "skipping: author '$AUTHOR' not in allowlist"
+                   # Close out the instant pending status a label run set.
+                   set_commit_status success "Skipped — author not in the pilot allowlist"
                    echo "::endgroup::"; continue ;;
               esac
             fi
@@ -207,7 +228,9 @@ jobs:
             if [ "$MERGEABLE" != "CONFLICTING" ] || [ "$IS_FORK" = "true" ]; then
               echo "skipping (mergeable=$MERGEABLE fork=$IS_FORK)"
               # Standing subscription: keep the label so the next push to
-              # the default branch re-checks this PR.
+              # the default branch re-checks this PR. Also closes out the
+              # instant pending status a label run set.
+              set_commit_status success "No lockfile conflicts — watching future pushes to main"
               echo "::endgroup::"; continue
             fi
 
